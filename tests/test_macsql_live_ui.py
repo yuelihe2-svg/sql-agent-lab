@@ -63,7 +63,11 @@ def test_browser_write_endpoints_reject_foreign_origin_and_invalid_body():
     thread.start()
     try:
         with httpx.Client(base_url=f'http://127.0.0.1:{server.server_port}', trust_env=False) as client:
-            assert client.post('/api/start', json={}, headers={'Origin': 'https://example.com'}).status_code == 403
+            for method in ('POST', 'PUT', 'DELETE'):
+                denied = client.request(method, '/api/start', json={'question': '拒绝后也应返回完整响应'},
+                                        headers={'Origin': 'https://example.com'})
+                assert denied.status_code == 403
+                assert denied.json()['error'] == 'Local same-origin requests only'
             assert client.post('/api/start', json=[]).status_code == 400
             assert client.get('/api/runs', headers={'Host': 'foreign.example'}).status_code == 403
             page = client.get('/')

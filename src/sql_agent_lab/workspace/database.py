@@ -20,7 +20,7 @@ from .models import (
 )
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 # One implicit local workspace. Restarts reuse this id instead of inserting another.
 LOCAL_WORKSPACE_ID = '5c6a1e0a-7b34-4d5e-9f10-0a1b2c3d4e5f'
 LOCAL_WORKSPACE_NAME = 'Local'
@@ -30,7 +30,8 @@ LOCAL_USER_NAME = 'Local'
 APP_TABLES = frozenset({
     'schema_migrations', 'workspace', 'app_user', 'membership', 'data_source',
     'data_source_grant', 'conversation', 'message', 'agent_run', 'audit_event',
-    'database_profile', 'knowledge_document', 'deleted_conversation', 'organization_identity', *FTS_TABLES,
+    'database_profile', 'knowledge_document', 'deleted_conversation', 'organization_identity',
+    'personal_memory', *FTS_TABLES,
 })
 # Columns that would copy a user database, a credential, or gold SQL.
 FORBIDDEN_COLUMNS = frozenset({
@@ -158,6 +159,19 @@ CREATE TABLE IF NOT EXISTS organization_identity (
     issuer TEXT NOT NULL, subject TEXT NOT NULL,
     user_id TEXT NOT NULL UNIQUE REFERENCES app_user(id),
     PRIMARY KEY (issuer, subject)
+);
+"""), (7, """
+CREATE TABLE personal_memory (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES app_user(id),
+    datasource_id TEXT NOT NULL REFERENCES data_source(id),
+    kind TEXT NOT NULL CHECK (kind IN ('preference','correction')),
+    term TEXT,
+    value TEXT,
+    version INTEGER NOT NULL CHECK (version > 0),
+    updated_at TEXT NOT NULL,
+    CHECK ((term IS NULL) = (value IS NULL)),
+    UNIQUE(user_id, datasource_id, kind, term)
 );
 """))
 
@@ -688,6 +702,50 @@ class WorkspaceStore:
         with self._session() as conn:
             return {row[0] for row in conn.execute('SELECT r.id FROM agent_run r JOIN deleted_conversation d '
                                                    'ON d.conversation_id=r.conversation_id')}
+
+    def personal_memories(self, user_id, datasource_id):
+        with self._session() as conn:
+            return [dict(row) for row in conn.execute(
+                'SELECT id, kind, term, value, version, updated_at FROM personal_memory '
+                'WHERE user_id=? AND datasource_id=? AND term IS NOT NULL ORDER BY kind, term',
+                (user_id, datasource_id))]
+
+    def change_memory(self, user_id, datasource_id, payload):
+        from .memory import MemoryConflict, validate_entry
+        action = payload.get('action')
+        scope = (user_id, datasource_id)
+        with self._session() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if action == 'create':
+                kind, term, value = validate_entry(payload)
+                if conn.execute('SELECT 1 FROM personal_memory WHERE user_id=? AND datasource_id=? '
+                                'AND kind=? AND term=?', (*scope, kind, term)).fetchone():
+                    raise MemoryConflict('该记忆已存在，请核对后编辑原记录。')
+                if conn.execute('SELECT COUNT(*) FROM personal_memory WHERE user_id=? AND datasource_id=? '
+                                'AND term IS NOT NULL', scope).fetchone()[0] >= 100:
+                    raise ValueError('当前数据库已有 100 条个人记忆，请先删除不再使用的记录。')
+                key = str(uuid.uuid4())
+                conn.execute('INSERT INTO personal_memory(id,user_id,datasource_id,kind,term,value,version,updated_at) '
+                             'VALUES (?,?,?,?,?,?,1,?)', (key, *scope, kind, term, value, utc_now()))
+            elif action in ('update', 'delete'):
+                key = payload.get('id')
+                if not isinstance(key, str) or type(payload.get('version')) is not int:
+                    raise ValueError('请提供记忆编号和版本。')
+                current = conn.execute('SELECT kind,term,version FROM personal_memory WHERE user_id=? '
+                                       'AND datasource_id=? AND id=? AND term IS NOT NULL', (*scope, key)).fetchone()
+                if current is None:
+                    from .accounts import AccessDenied
+                    raise AccessDenied('Not found')
+                if current['version'] != payload['version']:
+                    raise MemoryConflict('记忆已更新，请重新打开后核对内容。')
+                term = value = None
+                if action == 'update':
+                    _, term, value = validate_entry(dict(current, value=payload.get('value')))
+                conn.execute('UPDATE personal_memory SET term=?,value=?,version=version+1,updated_at=? '
+                             'WHERE id=? AND user_id=? AND datasource_id=?', (term, value, utc_now(), key, *scope))
+            else:
+                raise ValueError('未知记忆操作。')
+            self._audit(conn, user_id, action, 'personal_memory', key, 'ok')
 
     def save_profile(self, datasource_id, workspace_id, fingerprint, extracted_at, profile_json):
         """Replace the stored catalog profile. This does not open a user database."""

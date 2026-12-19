@@ -64,7 +64,12 @@ def test_initial_query_against_sqlite(workspace, monkeypatch, question, oracle, 
     cid = app.create_conversation({"datasource_id": "shop"})["id"]
     result = ask(app, cid, question)
     assert calls
-    if display:
+    if candidate == COUNTS.replace("DISTINCT o.id", "*"):
+        assert not display
+        assert result["aggregate_check"]["metric"] == "category_count"
+        assert "COUNT(DISTINCT" in result["sql"]
+        assert sorted(tuple(row) for row in result["rows"]) == sorted(expected)
+    elif display:
         assert sorted(tuple(row) for row in result["rows"]) == sorted(expected)
     else:
         assert result["needs_clarification"]

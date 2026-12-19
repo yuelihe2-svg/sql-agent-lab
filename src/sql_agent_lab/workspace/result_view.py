@@ -20,6 +20,8 @@ VIEW_FIELDS = (
     'summary', 'state', 'stage', 'execution_status', 'sql', 'columns', 'rows',
     'preview', 'has_more', 'truncated', 'complete', 'error', 'elapsed_seconds',
     'tokens', 'evaluated', 'grounding', 'needs_clarification', 'citations',
+    'topic_summary', 'summary_reset', 'correction_ref', 'memory_check', 'display_amounts', 'aggregate_check',
+    'business_check',
 )
 
 
@@ -43,14 +45,26 @@ def public_result(directory, *, state, stage, result, task_error=None):
     elapsed = _elapsed(loaded.get('elapsed_seconds'))
     error = _error_summary(state, loaded, feedback, task_error)
     from .answer_checks import result_caveat, query_basis
-    summary = _summary(state, loaded, feedback, columns, rows, complete, error)
+    from .memory import display_amounts
+    amounts = display_amounts(columns, rows, loaded.get('amount_decimals'))
+    summary = _summary(state, loaded, feedback, columns, rows, complete, error, amounts)
     caveat = result_caveat({**feedback, 'has_more': has_more, 'truncated': truncated}) if executed and summary else ''
     if caveat:
         summary += ' ' + caveat
+    aggregate = loaded.get('aggregate_check') if state == 'completed' and executed else None
+    business = loaded.get('business_check') if state == 'completed' and executed else None
     if summary and executed and sql:
-        summary += '\n' + query_basis(sql)
+        checked = business or aggregate
+        summary += '\n' + ('本次 SQL 使用的口径（请核对）：' + checked['basis'] if checked else query_basis(sql))
     return {
+        'business_check': business,
         'summary': summary,
+        'topic_summary': loaded.get('topic_summary') if state == 'completed' else None,
+        'summary_reset': state == 'completed' and loaded.get('summary_reset') is True,
+        'correction_ref': loaded.get('correction_ref') if state == 'completed' else None,
+        'memory_check': loaded.get('memory_check') if state == 'completed' and executed else None,
+        'aggregate_check': aggregate,
+        'display_amounts': amounts,
         'citations': loaded.get('citations', []),
         'needs_clarification': isinstance(loaded.get('clarification'), str) and bool(loaded['clarification']),
         'state': state if isinstance(state, str) else 'unknown',
@@ -220,7 +234,7 @@ def _friendly(message):
     return raw
 
 
-def _summary(state, result, feedback, columns, rows, complete, error):
+def _summary(state, result, feedback, columns, rows, complete, error, amounts):
     if result.get('answer'):
         return result['answer']
     if result.get('clarification'):
@@ -245,7 +259,7 @@ def _summary(state, result, feedback, columns, rows, complete, error):
         elif value == '':
             text = label + '的查询结果为空字符串（长度为 0 的文本），不等于 NULL。'
         else:
-            shown = _format_value(value)
+            shown = amounts.get('0,0', _format_value(value))
             text = label + '的查询结果是 ' + shown + '。'
     elif complete:
         text = ('查询返回了 ' + str(len(rows)) + ' 行、' + str(len(columns))

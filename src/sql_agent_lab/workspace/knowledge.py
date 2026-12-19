@@ -17,6 +17,7 @@ import uuid
 from sql_agent_lab.macsql.task_lifecycle import utc_now
 
 from .database import LOCAL_WORKSPACE_ID
+from .business_schema import TITLE as BUSINESS_TITLE
 
 
 FORMATS = frozenset({'markdown', 'text', 'json'})
@@ -49,6 +50,8 @@ def _document_operation():
 def create_knowledge(store, workspace_db, datasource_id, title, document_format, body, *, file_data=None):
     title, document_format, body, stored = _prepare(title, document_format, body, file_data)
     store.get_data_source(datasource_id)
+    if title == BUSINESS_TITLE and any(r['title'] == title for r in store.list_knowledge_rows(datasource_id)):
+        raise ValueError('当前数据库已有业务语义层，请编辑原配置。')
     now = utc_now()
     key = uuid.uuid4().hex
     record = {
@@ -79,6 +82,9 @@ def update_knowledge(store, workspace_db, datasource_id, knowledge_id, title, do
                      *, expected_version=None, file_data=None):
     title, document_format, body, stored = _prepare(title, document_format, body, file_data)
     current = store.get_knowledge_row(datasource_id, knowledge_id)
+    if title == BUSINESS_TITLE and current['title'] != title and any(
+            r['title'] == title for r in store.list_knowledge_rows(datasource_id)):
+        raise ValueError('当前数据库已有业务语义层，请编辑原配置。')
     directory = knowledge_dir(workspace_db)
     if expected_version is not None and (type(expected_version) is not int or expected_version != current['version']):
         raise ValueError('业务说明版本已变化，请刷新后重新编辑。')

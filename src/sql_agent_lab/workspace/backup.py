@@ -179,6 +179,13 @@ def _apply_later_deletions(target, source):
             SELECT id, ?6 FROM conversation WHERE id=?1 AND workspace_id=?2
                 AND user_id=?3 AND datasource_id=?4 AND created_at=?5
         """, newer.execute(lookup))
+        # Only reconcile matching identities. Never copy private text between snapshots.
+        if newer.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='personal_memory'").fetchone():
+            target.executemany("""
+                UPDATE personal_memory SET term=NULL, value=NULL, version=?4, updated_at=?5
+                WHERE id=?1 AND user_id=?2 AND datasource_id=?3 AND version < ?4
+            """, newer.execute("SELECT id,user_id,datasource_id,version,updated_at FROM personal_memory "
+                              "WHERE term IS NULL"))
 
 
 def restore_backup(root, destination, *, deletions_from=None):

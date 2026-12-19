@@ -216,6 +216,8 @@ def _review_sql(agent, state, frozen):
         updates.update(semantic_status='revision_guard_rejected',
                        semantic_report={**report, 'guard': {'code': error.code, 'reason': str(error)}})
         return finish(updates, error.code)
+    if getattr(agent, 'sql_guard', None):
+        candidate = agent.sql_guard(candidate)
     agent._event(state, 'semantic_revision_guard', passed=True, code='grounded_edits_applied',
                  changes=report.get('changes', []), sql=candidate,
                  note='Grounding, anchors and edit application checked; semantic correctness is not proved')

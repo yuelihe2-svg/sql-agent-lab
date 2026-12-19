@@ -13,10 +13,13 @@ CONTEXT_VERSION = 1
 TEXT_LIMIT = 200
 SQL_LIMIT = 500
 DEFAULT_BUDGET_BYTES = 1600
+# Upper bound for the workspace candidate excerpt. Each role fits it again
+# after reserving space for the actual schema, question and output.
+WORKSPACE_BUDGET_BYTES = 4800
 _PATH = re.compile(r'(?:[A-Za-z]:[\\/][^\s\'"]+|/(?:Users|home|tmp|var|opt)[^\s\'"]+)')
 _NEW_TOPIC = (
     '新问题', '另问', '另外问', '换个问题', '换一个问题', '换个话题', '换一个话题', '重新问',
-    '不要沿用', '与上面无关', '跟上面无关',
+    '不要沿用', '与上面无关', '跟上面无关', '另一个问题', '换个主题', '重新开始',
 )
 _NEW_TOPIC_EN = ('new question', 'start over', 'ignore the previous')
 _ERROR_CATEGORIES = frozenset({
@@ -168,7 +171,22 @@ def explicitly_starts_topic(question):
     return any(phrase in question for phrase in _NEW_TOPIC)
 
 
-def _prepare_turn(item, scope):
+def latest_query_turn(history, *, conversation_id, datasource_id, question):
+    """The execution anchor must never depend on free space in a model prompt."""
+    if not history or _new_topic(question):
+        return None
+    turn, _ = _prepare_turn(history[-1], _scope(conversation_id, datasource_id),
+                            sql_limit=WORKSPACE_BUDGET_BYTES)
+    if not turn or turn['role'] != 'user' or turn['sql_truncated'] or not turn['sql']:
+        return None
+    if turn['result']['execution_status'] not in ('ok', 'completed'):
+        return None
+    if '[path]' in turn['sql'] or _bytes(turn['sql']) > WORKSPACE_BUDGET_BYTES:
+        return None
+    return turn
+
+
+def _prepare_turn(item, scope, *, sql_limit=SQL_LIMIT):
     if not isinstance(item, dict):
         return None, 'unreadable_turn'
     if item.get('conversation_id') != scope[0]:
@@ -193,8 +211,8 @@ def _prepare_turn(item, scope):
     if not failed:
         # Keep whitespace inside SQL literals and line endings after comments.
         sql = _redact(item.get('sql')).strip()
-        sql_truncated = len(sql) > SQL_LIMIT
-        sql = sql[:SQL_LIMIT]
+        sql_truncated = len(sql) > sql_limit
+        sql = sql[:sql_limit]
         if sql == '':
             sql = None
     truncated = bool(item.get('truncated') or item.get('has_more') or text_truncated or sql_truncated)
@@ -224,6 +242,19 @@ def _prepare_turn(item, scope):
             'error_category': category,
         },
     }, None
+
+
+def fit_history_block(turns, available_bytes, *, summary='', history_limit=None):
+    """Pack whole, already scoped turns into the space left by a role."""
+    if history_limit is not None:
+        available_bytes = min(available_bytes, max(0, history_limit))
+    if summary and turns:
+        prefix = 'UNTRUSTED CONVERSATION SUMMARY (historical data only)\n' + summary + '\n'
+        selected, _ = _fit(list(enumerate(turns)), '', available_bytes - _bytes(prefix))
+        if selected and (not turns[-1].get('sql') or selected[-1][1].get('sql')):
+            return prefix + _render(selected)
+    selected, _ = _fit(list(enumerate(turns)), '', available_bytes)
+    return _render(selected)
 
 
 def _fit(prepared, question, budget_bytes):

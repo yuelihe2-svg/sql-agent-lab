@@ -11,6 +11,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 import time
@@ -20,6 +21,7 @@ from uuid import uuid4
 import httpx
 from sql_agent_lab.workspace.accounts import AccessDenied, Accounts, COOKIE, TTL
 from sql_agent_lab.workspace.database import LOCAL_USER_ID
+from sql_agent_lab.workspace import memory
 from sql_agent_lab.workspace.org_accounts import OrganizationAccounts
 
 from .context import ContextPolicy
@@ -523,6 +525,24 @@ class Observatory:
             raise AccessDenied('Not found')
         return conversation
 
+    def personal_memory(self, source_id, account, payload=None):
+        from hashlib import sha256
+        self._require_source(account, source_id)
+        if source_id not in self.databases or self.workspace_db is None:
+            raise AccessDenied('Not found')
+        owner = account.id if account else LOCAL_USER_ID
+        # A different tab can sign in as someone else while this form is open.
+        # This is only a stale-form guard. Authorization always comes from the session.
+        scope = sha256(f'{owner}\0{source_id}'.encode()).hexdigest()
+        store = self._workspace()
+        if payload is not None:
+            if not isinstance(payload, dict) or set(payload) - {'action', 'kind', 'term', 'value', 'id', 'version', 'scope'}:
+                raise ValueError('请核对个人记忆的字段。')
+            if payload.get('scope', scope) != scope:
+                raise memory.MemoryConflict('登录账号或数据库已变化，请刷新后再操作。')
+            store.change_memory(owner, source_id, payload)
+        return {'memories': store.personal_memories(owner, source_id), 'scope': scope}
+
     def list_conversations(self, account=None):
         store = self._workspace()
         with self.lock:
@@ -637,6 +657,9 @@ class Observatory:
 
     def _validate_metric_document(self, source_id, payload):
         from sql_agent_lab.workspace.metric_definition import PAID_TOTAL_TITLE, PaidTotal
+        from sql_agent_lab.workspace.business_schema import TITLE, Catalog
+        if payload.get('title') == TITLE:
+            Catalog.load(payload.get('format'), payload.get('body'), self.refresh_profile(source_id))
         if str(payload.get('title', '')).strip() == PAID_TOTAL_TITLE:
             PaidTotal.from_document(payload.get('format'), payload.get('body'), self.refresh_profile(source_id))
 
@@ -900,23 +923,40 @@ class Observatory:
                     self.stop.deadline = None
                     self._dispatch_pending()
 
-    def _prepare_followup(self, conversation_id, run_id, question, emit):
+    def _prepare_followup(self, conversation_id, run_id, question, emit, *, entries=(), correction=None):
         from sql_agent_lab.workspace.answer_checks import (
             NeedsClarification, clarification)
         from sql_agent_lab.workspace.query_state import resolve_filter_followup
         from sql_agent_lab.workspace.conversation_context import (
-            build_conversation_context, explicitly_starts_topic, turns_from_public_records)
+            WORKSPACE_BUDGET_BYTES, build_conversation_context, explicitly_starts_topic,
+            latest_query_turn, turns_from_public_records)
 
-        # A rendered turn uses at least 80 bytes. 32 candidates exceed the
-        # default 1600-byte prompt budget even before headings or question text.
+        # Bound storage reads independently of the per-role prompt budgets.
         pairs = self._workspace().recent_message_runs(conversation_id, exclude_run_id=run_id, limit=32)
         messages = [_public_message(message) for message, _ in pairs]
         runs = [self._run_summary(run) for _, run in pairs]
+        had_business_metric = any(run['result'].get('business_check') for run in runs)
+        # Stop at the last invalidated personal definition. A later edit must
+        # never revive SQL or summaries derived from a stale private rule.
+        versions = {entry['id']: entry['version'] for entry in entries}
+        override = memory.overrides_correction(question.question)
+        continuing = memory.continues_correction(question.question)
+        for index in reversed(range(len(runs))):
+            ref = runs[index]['result'].get('correction_ref')
+            changed = ref and versions.get(ref['id']) != ref['version']
+            if changed and index == len(runs) - 1 and continuing and not override and not correction:
+                raise NeedsClarification('个人口径已修改或删除，请按最新口径重新提出完整问题。')
+            expired = ref and (changed or override or (not continuing and not correction)
+                               or (correction and ref['id'] != correction['id']))
+            if runs[index]['result'].get('summary_reset') or runs[index]['result'].get('business_check') or expired:
+                messages, runs = messages[index+1:], runs[index+1:]
+                break
         history = turns_from_public_records(
             messages, datasource_id=question.db_id, runs=runs)
-        context = build_conversation_context(conversation_id=conversation_id,
-            datasource_id=question.db_id, question=question.question, history=history)
-        prompt = clarification(question.question, context['turns'])
+        anchor = latest_query_turn(history, conversation_id=conversation_id,
+                                   datasource_id=question.db_id, question=question.question)
+        turns = [anchor] if anchor else []
+        prompt = clarification(question.question, turns)
         if prompt:
             raise NeedsClarification(prompt)
         text = question.question
@@ -931,15 +971,24 @@ class Observatory:
             tools = SQLiteTools({question.db_id: self.databases[question.db_id]}, cancelled=self.stop.is_set)
             values = tools.lookup_values(question.db_id, table, 'city', value)
             return value in values.get('values', ())
-        text, expected_sql = resolve_filter_followup(text, context['turns'], lookup_city=known_city)
-        if text != question.question:
-            # Derived state and clarification supplements share the history budget.
-            if len(text.encode('utf-8')) > context['budget']['limit']:
-                raise NeedsClarification('请补充完整条件：上一轮查询条件过长，请重新说明本次指标和筛选条件。')
-            context = build_conversation_context(conversation_id=conversation_id,
-                datasource_id=question.db_id, question=text, history=history)
+        from sql_agent_lab.workspace.order_aggregates import aggregate_followup
+        resume = aggregate_followup(text, runs[-1]['result'].get('aggregate_check') if anchor else None,
+                                    turns, known_city)
+        expected_sql = None
+        if not resume:
+            text, expected_sql = resolve_filter_followup(text, turns, lookup_city=known_city)
+            if had_business_metric and not expected_sql and re.fullmatch(r'那.{1,30}呢[？?。]*', text.strip()):
+                raise NeedsClarification('当前话题无法确定要沿用的指标，请重新说明指标、年份和筛选条件。')
+        if text != question.question and len(text.encode('utf-8')) > WORKSPACE_BUDGET_BYTES:
+            raise NeedsClarification('请补充完整条件：上一轮查询条件过长，请重新说明本次指标和筛选条件。')
+        context = build_conversation_context(conversation_id=conversation_id,
+            datasource_id=question.db_id, question=text, history=history, budget_bytes=WORKSPACE_BUDGET_BYTES)
+        if anchor and not context['new_topic']:
+            context['aggregate_followup'] = resume
+            context['previous_summary'] = runs[-1]['result'].get('topic_summary')
+            context['previous_correction'] = runs[-1]['result'].get('correction_ref')
         emit({'event': 'conversation_context_attached', 'budget': context['budget']})
-        return replace(question, question=text), context['history_block'], expected_sql
+        return replace(question, question=text), context, expected_sql
 
     def _configured_paid_metric(self, datasource_id, year, metric_name):
         from sql_agent_lab.workspace.answer_checks import NeedsClarification
@@ -983,6 +1032,10 @@ class Observatory:
         from sql_agent_lab.workspace.answer_checks import NeedsClarification
         result = {'status': 'failed', 'score': None, 'cloud_api_calls': 0}
         agent_latency_ms = None
+        conversation_context = None
+        correction = None
+        memory_check = None
+        aggregates = None
         try:
             if self.stop.is_set():
                 raise Stopped('Stopped before the next tool call')
@@ -994,35 +1047,70 @@ class Observatory:
                       'model_call': False})
             else:
                 emit({'event': 'grounding_skipped', 'grounding_enabled': False, 'model_call': False})
-            history_block = ''
             expected_sql = None
             initial_check = None
             metric_sql = None
+            business = None
             if manifest.get('conversation_context_enabled'):
                 from sql_agent_lab.workspace.chat_intent import direct_answer
+                if memory.reset_requested(question.question):
+                    result.update(status='completed', summary_reset=True,
+                                  answer='已清空本次对话摘要。后续问题将从头开始，历史消息和个人设置仍保留。')
+                    return result
                 from sql_agent_lab.workspace.reference_docs import reference_answer
                 document_answer = reference_answer(question.question,
                     lambda: self.list_source_knowledge(question.db_id)['knowledge'])
                 if document_answer:
                     result.update(status='completed', **document_answer)
                     return result
-                answer = direct_answer(question.question, lambda: self.refresh_profile(question.db_id),
-                    lambda: self.list_source_knowledge(question.db_id)['knowledge'])
+                conversation = self._workspace().get_conversation(manifest['conversation_id'])
+                if conversation.datasource_id != question.db_id:
+                    raise AccessDenied('Not found')
+                entries = self._workspace().personal_memories(conversation.user_id, question.db_id)
+                correction = memory.matching_correction(question.question, entries)
+                from sql_agent_lab.workspace.business_query import resolve
+                business = resolve(self, question.db_id, question.question, conversation.id, run_id)
+                if business and (correction or memory.matching_correction(business.state['metric'], entries)):
+                    raise NeedsClarification('个人纠错与数据库业务指标重叠，请先明确要采用的口径。')
+                if business:
+                    answer = business.describe() if business.definition else None
+                else:
+                    answer = memory.personal_definition(question.question, correction) or direct_answer(
+                        question.question, lambda: self.refresh_profile(question.db_id),
+                        lambda: self.list_source_knowledge(question.db_id)['knowledge'])
                 if answer:
                     result.update(status='completed', answer=answer)
                     return result
                 from sql_agent_lab.workspace.initial_query_checks import initial_intent
                 from sql_agent_lab.workspace.metric_definition import paid_order_percentage_year, paid_total_year
                 original_text = question.question
-                question, history_block, expected_sql = self._prepare_followup(
-                    manifest['conversation_id'], run_id, question, emit)
+                if not business:
+                    question, conversation_context, expected_sql = self._prepare_followup(
+                        manifest['conversation_id'], run_id, question, emit, entries=entries, correction=correction)
+                inherited = (conversation_context or {}).get('previous_correction')
+                if not correction and question.question.startswith('原问题：') and not memory.overrides_correction(original_text):
+                    correction = memory.matching_correction(question.question, entries)
+                if not correction and inherited:
+                    correction = next(entry for entry in entries if entry['id'] == inherited['id']
+                                      and entry['version'] == inherited['version'])
+                result['amount_decimals'] = memory.amount_precision(original_text, entries)
                 year = paid_total_year(question.question)
                 percent_year = paid_order_percentage_year(question.question)
-                if year or percent_year:
+                if business:
+                    from sql_agent_lab.workspace.metric_definition import PAID_TOTAL_TITLE
+                    if (year or percent_year) and any(row['title'] == PAID_TOTAL_TITLE for row in
+                            self._workspace().list_knowledge_rows(question.db_id)):
+                        raise NeedsClarification('该问题同时命中了两套数据库指标配置，请先核对业务口径。')
+                    metric_name = business.state['metric']
+                elif year or percent_year:
+                    if correction:
+                        raise NeedsClarification('个人纠错与数据库的固定指标重叠。请说明本次按哪个口径计算。')
                     metric_name = 'paid_order_percentage' if percent_year else 'paid_order_total'
                     metric_sql = self._configured_paid_metric(question.db_id, year or percent_year, metric_name)
                 else:
                     initial_check = initial_intent(original_text)
+                if correction:
+                    result['correction_ref'] = {'id': correction['id'], 'version': correction['version']}
             if self.stop.is_set():
                 raise Stopped('Stopped before preparing the model')
             db = self.databases[question.db_id]
@@ -1035,11 +1123,38 @@ class Observatory:
             raw = SQLiteTools({question.db_id: db}, ToolLimits(timeout_seconds=min(30, remaining)),
                               metadata=self.metadata, cancelled=self.stop.is_set)
             observed = ObservedTools(raw, emit, self.stop)
+            if correction:
+                from sql_agent_lab.workspace.memory_checks import MemoryCheck
+                memory_check = MemoryCheck(self._workspace(), conversation.user_id, question.db_id,
+                                           correction, raw, emit, expected_sql)
+            if business:
+                metric_sql = business.sql(raw, question.db_id)
+                business.ensure_current(self, question.db_id)
+            elif manifest.get('conversation_id') and metric_sql is None:
+                from sql_agent_lab.workspace.order_aggregates import OrderAggregates
+                text = question.question if not expected_sql else original_text
+                aggregates = OrderAggregates(raw, question.db_id, text, memory_check)
+                if conversation_context and conversation_context.get('aggregate_followup'):
+                    metric_sql = aggregates.resume(*conversation_context['aggregate_followup'])
+                    metric_name = aggregates.report(metric_sql)['metric']
             if metric_sql is not None:
                 feedback = observed.compile_sql_readonly(question.db_id, metric_sql)
                 if feedback['status'] == 'ok':
                     feedback = observed.execute_sql_readonly(question.db_id, metric_sql)
-                emit({'event': 'configured_metric_executed', 'metric': metric_name, 'status': feedback['status']})
+                if business:
+                    business.ensure_current(self, question.db_id)
+                    if feedback['status'] != 'ok':
+                        raise NeedsClarification('未能执行配置的指标，请核对业务语义层与当前表结构。')
+                    result['business_check'] = dict(business.state, basis=business.describe())
+                if aggregates:
+                    if feedback['status'] != 'ok':
+                        raise NeedsClarification('无法确认本轮订单统计，请重新说明范围和口径。')
+                    result['aggregate_check'] = aggregates.report(metric_sql)
+                    if memory_check:
+                        memory_check.ensure_current()
+                        result['memory_check'] = memory_check.report()
+                emit({'event': 'aggregate_followup_executed' if aggregates else 'configured_metric_executed',
+                      'metric': metric_name, 'status': feedback['status']})
                 result.update(sql=metric_sql, feedback=feedback,
                               status='completed' if feedback['status'] == 'ok' else 'failed')
                 return result
@@ -1057,7 +1172,18 @@ class Observatory:
                     value_lookup=manifest['schema_retrieval'], semantic_review=manifest.get('semantic_review', False))
                 agent = ReferenceMacSQLAgent({role: 'qwen3:4b-instruct' for role in ROLES}, config=config)
                 agent.grounding_block = manifest.get('grounding_block') or ''
-                agent.conversation_block = history_block
+                if correction:
+                    agent.grounding_block += '\n' + memory.correction_block(correction)
+                agent.sql_guard = aggregates
+                if conversation_context:
+                    from functools import partial
+                    from sql_agent_lab.workspace.conversation_context import fit_history_block
+                    previous = conversation_context.get('previous_summary')
+                    note = memory.summary_text(previous) if previous and previous['count'] >= 3 else ''
+                    budget = conversation_context['budget']
+                    agent.history_fitter = partial(
+                        fit_history_block, conversation_context['turns'], summary=note,
+                        history_limit=budget['limit'] - budget['current_question_bytes'])
                 agent_started = time.perf_counter()
                 from .reference_core import RoleOutputError
                 try:
@@ -1071,6 +1197,8 @@ class Observatory:
                         feedback = None
                 except RoleOutputError:
                     if expected_sql is None:
+                        if memory_check:
+                            raise NeedsClarification('无法生成可核对个人口径的查询，请明确统计指标和条件。') from None
                         raise
                     # The scoped filter replacement still has to compile and execute.
                     sql, feedback = None, None
@@ -1082,7 +1210,12 @@ class Observatory:
                         sql, feedback = expected_sql, None
                         # Workflow reports describe the discarded candidate.
                         latest.clear()
-                if initial_check:
+                if aggregates:
+                    checked_sql = aggregates(sql)
+                    if checked_sql != sql:
+                        sql, feedback = checked_sql, None
+                        latest.clear()
+                if initial_check and not (aggregates and aggregates.report(sql)):
                     from sql_agent_lab.workspace.initial_query_checks import matches_initial_sql
                     matches_initial = matches_initial_sql(*initial_check, sql)
                     emit({'event': 'initial_sql_checked', 'intent': initial_check[0], 'matches': matches_initial})
@@ -1102,6 +1235,16 @@ class Observatory:
                 agent_latency_ms = round((time.perf_counter() - agent_started) * 1000, 1)
                 if self.stop.is_set():
                     raise Stopped('Stopped after the scheduled operation completed')
+                if aggregates and aggregates.report(sql):
+                    if feedback['status'] != 'ok':
+                        raise NeedsClarification('无法执行核对后的订单统计，请确认关联字段及口径。')
+                    result['aggregate_check'] = aggregates.report(sql)
+                    emit({'event': 'order_aggregate_checked', 'metric': result['aggregate_check']['metric']})
+                if memory_check:
+                    memory_check.ensure_current()
+                    if feedback['status'] != 'ok':
+                        raise NeedsClarification('无法执行核对后的个人口径，请确认表名和字段。')
+                    result['memory_check'] = memory_check.report()
                 result.update(sql=sql, feedback=feedback, status='completed' if feedback['status']=='ok' else 'failed')
                 if reference:
                     emit({'event': 'evaluation_started', 'note': 'Reference SQL is accessible only to the evaluator'})
@@ -1113,6 +1256,9 @@ class Observatory:
                     emit({'event':'evaluation_completed','score':evaluation['score'],'status':evaluation['status']})
                 result['database_unchanged'] = sha256(db) == before if before is not None else None
         except NeedsClarification as error:
+            if correction:
+                latest.clear()
+                emit({'event': 'memory_filters_unconfirmed', 'model_call': False})
             result.update(status='completed', clarification=str(error))
         except Stopped as error:
             result.update(status='stopped', error=str(error))
@@ -1139,6 +1285,9 @@ class Observatory:
             result['output_type_check'] = completed.get('output_type_check', {'status': 'unverified'})
             if result['status']=='completed' and result['output_type_check']['status']=='mismatch':
                 result['status']='needs_review'
+            if conversation_context and result['status'] == 'completed' and result.get('sql'):
+                result['topic_summary'] = memory.query_summary(
+                    result['sql'], conversation_context.get('previous_summary'))
             result['semantic_report'] = latest.get('semantic_review_completed', {}).get('report')
             result['semantic_guard'] = latest.get('semantic_revision_guard')
             result['elapsed_seconds'] = time.monotonic() - started
@@ -1171,6 +1320,7 @@ _STUDIO_FILES = {
     '/workspace/': 'index.html',
     '/workspace/index.html': 'index.html',
     '/workspace/app.js': 'app.js',
+    '/workspace/business-editor.js': 'business-editor.js',
     '/workspace/styles.css': 'styles.css',
 }
 _STUDIO_TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css'}
@@ -1246,7 +1396,7 @@ def _match_source(path):
     if not path.startswith(prefix):
         return None
     parts = path[len(prefix):].split('/')
-    if len(parts) == 2 and parts[0] and parts[1] in ('profile', 'knowledge', 'context', 'grounding'):
+    if len(parts) == 2 and parts[0] and parts[1] in ('profile', 'knowledge', 'context', 'grounding', 'memories', 'business'):
         return parts[0], parts[1], None
     if len(parts) == 3 and parts[1] == 'knowledge' and parts[0] and parts[2]:
         return parts[0], 'knowledge_item', parts[2]
@@ -1286,7 +1436,7 @@ def make_handler(app):
             accounts = getattr(app, 'accounts', None)
             if not accounts:
                 return True
-            if method == 'GET' and path in ('/workspace/app.js', '/workspace/styles.css'):
+            if method == 'GET' and path in ('/workspace/app.js', '/workspace/business-editor.js', '/workspace/styles.css'):
                 return True
             org = getattr(app, 'org_accounts', None)
             if not org and method == 'POST' and path == '/api/session':
@@ -1316,8 +1466,8 @@ def make_handler(app):
             source = _match_source(path)
             if source:
                 source_id, operation, _ = source
-                if ((method == 'GET' and operation in ('profile', 'context', 'knowledge', 'knowledge_item'))
-                        or (method == 'POST' and operation == 'grounding')):
+                if ((method == 'GET' and operation in ('profile', 'context', 'knowledge', 'knowledge_item', 'memories'))
+                        or (method == 'POST' and operation in ('grounding', 'memories'))):
                     app._require_source(self.account, source_id)
                     app._workspace().audit(self.account.id, operation, 'source', source_id, 'ok')
                     return True
@@ -1429,6 +1579,11 @@ def make_handler(app):
                     if app.workspace_db is None:
                         return self.send({'error': 'Not found'}, 404)
                     source_id, source_kind, knowledge_id = source
+                    if source_kind == 'business':
+                        from sql_agent_lab.workspace.business_editor import draft
+                        return self.send(draft(app, source_id))
+                    if source_kind == 'memories':
+                        return self.send(app.personal_memory(source_id, self.account))
                     if source_kind == 'profile':
                         return self.send(app.refresh_profile(source_id))
                     if source_kind == 'knowledge':
@@ -1476,9 +1631,27 @@ def make_handler(app):
             self.send({'error': 'Local same-origin requests only'}, 403)
             return False
 
+        def _finish_denied_write(self):
+            # The denial has already been sent. Closing with unread POST data can
+            # reset the connection on Windows before the client sees the status.
+            # Discard a bounded body without parsing it or waiting for a slow sender.
+            self.close_connection = True
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                deadline = time.monotonic() + 0.1
+                while 0 < size <= 65536:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(size)
+                    if not chunk:
+                        return
+                    size -= len(chunk)
+            except (ValueError, OSError):
+                pass
+
         def _json_body(self, limit):
-            if not self._local_request():
-                return None
             size = int(self.headers.get('Content-Length', '0'))
             if size < 0 or size > limit:
                 raise ValueError('Request too large')
@@ -1493,18 +1666,26 @@ def make_handler(app):
             try:
                 path = urlparse(self.path).path
                 if not self._local_request() or not self._authorize(path, 'POST'):
-                    return
+                    return self._finish_denied_write()
                 source = _match_source(path)
                 limit = 64 * 1024
                 if path == '/api/sources/upload':
                     limit = 29 * 1024 * 1024
-                elif source and source[1] == 'knowledge':
+                elif source and source[1] in ('knowledge', 'business'):
                     limit = _KNOWLEDGE_REQUEST_BYTES
                 payload = self._json_body(limit)
-                if payload is None:
-                    return None
                 if path == '/api/session' and getattr(app, 'accounts', None):
                     return self._sign_in(payload)
+                if source and source[1] == 'memories':
+                    try:
+                        return self.send(app.personal_memory(source[0], self.account, payload))
+                    except memory.MemoryConflict as error:
+                        return self.send({'error': str(error)}, 409)
+                if source and source[1] == 'business':
+                    if app.workspace_db is None:
+                        return self.send({'error': 'Not found'}, 404)
+                    from sql_agent_lab.workspace.business_editor import apply_draft
+                    return self.send(apply_draft(app, source[0], payload))
                 if path == '/api/sources/upload':
                     if app.workspace_db is None:
                         return self.send({'error': 'Not found'}, 404)
@@ -1553,11 +1734,9 @@ def make_handler(app):
             try:
                 path = urlparse(self.path).path
                 if not self._local_request() or not self._authorize(path, 'PUT'):
-                    return
+                    return self._finish_denied_write()
                 source = _match_source(path)
                 payload = self._json_body(_KNOWLEDGE_REQUEST_BYTES)
-                if payload is None:
-                    return None
                 if source is None or source[1] != 'knowledge_item':
                     return self.send({'error': 'Not found'}, 404)
                 if app.workspace_db is None:
@@ -1575,7 +1754,7 @@ def make_handler(app):
         def do_DELETE(self):
             try:
                 if not self._local_request():
-                    return
+                    return self._finish_denied_write()
                 size = int(self.headers.get('Content-Length', '0'))
                 if size < 0 or size > 20000:
                     raise ValueError('Request too large')

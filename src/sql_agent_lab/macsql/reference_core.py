@@ -131,6 +131,8 @@ class ReferenceGraphAgent:
         self.config = config
         self.grounding_block = ''
         self.conversation_block = ''
+        self.history_fitter = None
+        self.sql_guard = None
         graph = StateGraph(WorkflowState)
         graph.add_node("select_schema", self._select)
         graph.add_node("decompose", self._decompose)
@@ -152,6 +154,8 @@ class ReferenceGraphAgent:
                                "models": self.models, **fields})
 
     def _execute(self, state):
+        if self.sql_guard:
+            state = {**state, 'sql': self.sql_guard(state['sql'])}
         feedback = self.config.tools.compile_sql_readonly(state['question'].db_id, state['sql'])
         self._event(state, 'sql_validation', sql=state['sql'], feedback=feedback,
                     repair_count=state['repair_count'])
@@ -183,9 +187,9 @@ class ReferenceGraphAgent:
                 return {'sql': previous['sql'], 'feedback': previous['feedback'],
                         'output_type_report': previous['output_type_report'],
                         'repair_previous': {}, 'repair_rejected': True}
-            return {'feedback': feedback, 'output_type_report': type_report,
+            return {'sql': state['sql'], 'feedback': feedback, 'output_type_report': type_report,
                     'repair_previous': {}, 'repair_rejected': False}
-        return {"feedback": feedback, 'output_type_report': type_report}
+        return {'sql': state['sql'], 'feedback': feedback, 'output_type_report': type_report}
 
     def _check_output(self, state, sql, feedback, *, phase='execution'):
         from .output_types import check_output_types

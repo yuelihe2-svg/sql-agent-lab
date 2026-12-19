@@ -121,6 +121,7 @@
     "知识正文": "Knowledge body",
     "保存修改": "Save changes",
     "填入指标口径模板": "Insert metric template",
+    "填入业务语义层模板": "Insert business model template",
     "检索预览": "Retrieval preview",
     "按当前数据源的目录和业务知识做匹配。不会执行 SQL，也不会把结果交给 Agent。": "Preview schema and knowledge matches for this data source. This does not run SQL.",
     "检索问题": "Search question",
@@ -214,6 +215,25 @@
     "选择对话": "Select conversation",
     "删除选中的对话？对话将从工作区隐藏。": "Delete the selected conversations? They will be hidden from the workspace.",
     "退出登录": "Sign out",
+    "我的记忆": "My memory",
+    "仅用于当前账号和这个数据库。新对话也会使用，本次明确要求优先。": "Applies to your account and this database across chats. Explicit instructions for this turn take priority.",
+    "金额小数位": "Decimal places for amounts",
+    "原始精度": "Original precision",
+    "仅影响金额预览，CSV 保留原值。": "Only the preview changes. CSV retains the original values.",
+    "口径纠错": "Personal definitions",
+    "术语": "Term",
+    "业务含义": "Business definition",
+    "保存口径": "Save definition",
+    "保存偏好": "Save preference",
+    "已保存": "Saved",
+    "删除这条记忆？已有对话和结果将保留。": "Delete this memory? Existing conversations and results will remain.",
+    "记忆已变化或同名，请重新打开核对。": "This memory has changed or already exists. Reopen to check.",
+    "关闭": "Close",
+    "查询摘要": "Query summary",
+    "已参考个人口径": "Personal definition referenced",
+    "已按个人口径补全筛选条件": "Missing filters added from your definition",
+    "个人口径的筛选条件已核对": "Filters checked against your definition",
+    "次查询": "queries",
     "你的账号暂时没有获授权的数据源，请联系维护者。": "Your account has no data sources. Contact the workspace operator."
   };
   function ui(text) { return locale === 'en' ? (english[text] ?? text) : text; }
@@ -302,6 +322,10 @@
         id: run.id,
         body: displaySummary(run),
         citations: view.citations || [],
+        displayAmounts: view.display_amounts || {},
+        topicSummary: view.topic_summary,
+        correction: view.correction_ref,
+        memoryCheck: view.memory_check,
         clarification: view.needs_clarification === true,
         needsReview: view.execution_status === 'needs_review',
         timedOut: view.error === '本次处理超时，可以缩小查询范围后重试。',
@@ -393,7 +417,7 @@
     if (locale === 'en' && basis && scalar && /^「[^」]+」的查询结果/.test(answer) && !item.needsReview) {
       const value = item.rows[0][0];
       shownAnswer = value == null ? 'The result is NULL. This does not mean zero.'
-        : value === '' ? 'The result is an empty string.' : 'Result: ' + cellText(value).text + '.';
+        : value === '' ? 'The result is an empty string.' : 'Result: ' + (item.displayAmounts?.['0,0'] ?? cellText(value).text) + '.';
     }
     const summary = el(doc, 'p', 'prose answer-summary', shownAnswer);
     (item.citations || []).forEach(function (citation, index) {
@@ -415,6 +439,13 @@
     } else {
       article.append(summary);
     }
+    if (item.memoryCheck && !item.clarification) {
+      const repaired = item.memoryCheck.status === 'repaired';
+      const note = repaired
+        ? ui('已按个人口径补全筛选条件') : ui('个人口径的筛选条件已核对');
+      const fields = repaired ? item.memoryCheck.added : item.memoryCheck.checked;
+      article.append(el(doc, 'p', 'hint', note + ' · ' + fields.join(', ')));
+    }
     if (item.preview && item.columns.length && item.rows.length) {
       const wrap = el(doc, 'div', 'table-wrap');
       wrap.tabIndex = 0;
@@ -433,12 +464,13 @@
       const thead = el(doc, 'thead');
       thead.append(headRow);
       const tbody = el(doc, 'tbody');
-      item.rows.forEach(function (row) {
+      item.rows.forEach(function (row, rowIndex) {
         const line = el(doc, 'tr');
         item.columns.forEach(function (column, index) {
           const cell = cellText(Array.isArray(row) ? row[index] : null);
           const value = Array.isArray(row) ? row[index] : null;
-          line.append(el(doc, 'td', cell.nullish ? 'null' : typeof value === 'number' ? 'numeric' : null, cell.text));
+          line.append(el(doc, 'td', cell.nullish ? 'null' : typeof value === 'number' ? 'numeric' : null,
+            item.displayAmounts?.[rowIndex + ',' + index] ?? cell.text));
         });
         tbody.append(line);
       });
@@ -571,7 +603,7 @@
     nodes.overviewKey = null;
     const turns = conversation ? pairTurns(conversation) : [];
     const threadKey = JSON.stringify([conversation && conversation.conversation.id, turns, state.workspace,
-      state.notice, state.datasourceId]);
+      state.notice, state.datasourceId, state.businessNotice]);
     if (threadKey !== nodes.threadKey) {
       renderThread(doc, state, nodes, handlers, turns, conversation);
       nodes.threadKey = threadKey;
@@ -613,6 +645,16 @@
         el(doc, 'h2', null, ui('开始对话')),
         el(doc, 'p', 'prose', ui('直接输入问题，发送后自动保存为新对话。'))
       );
+      const notice = state.businessNotice;
+      if (!state.team && notice?.source === state.datasourceId) {
+        const prompt = el(doc, 'div', 'business-invite');
+        const label = el(doc, 'div');
+        label.append(el(doc, 'strong', null, notice.title), el(doc, 'div', 'quiet', notice.text));
+        const check = el(doc, 'button', 'secondary', locale === 'en' ? 'Review metrics' : '核对业务指标');
+        check.addEventListener('click', handlers.business);
+        prompt.append(label, check);
+        empty.append(prompt);
+      }
       nodes.thread.append(empty);
     } else if (!turns.length) {
       nodes.thread.append(el(doc, 'div', 'empty-thread', ui('这段对话还没有问题。')));
@@ -663,7 +705,17 @@
       info.type = 'button';
       info.disabled = !state.workspace || Boolean(navigationLocked);
       info.addEventListener('click', function () { handlers.overview(item.id); });
-      menu.append(info);
+      const options = el(doc, 'div', 'database-options');
+      const memory = el(doc, 'button', 'memory-button', ui('我的记忆'));
+      memory.type = 'button';
+      memory.disabled = info.disabled;
+      memory.addEventListener('click', function () {
+        menu.open = false;
+        menuButton.focus();
+        handlers.memories(item.id, item.name);
+      });
+      options.append(info, memory);
+      menu.append(options);
       row.append(arrow, source, plus, menu);
       state.conversations.filter(function (talk) { return talk.datasource_id === item.id; }).forEach(function (talk) {
         if (state.deleteMode) {
@@ -743,6 +795,13 @@
       li.append(el(doc, 'p', null, selected.state === 'running' || selected.state === 'stopping'
         ? stageLabel(selected.stage) : statusLabel(selected.state)));
       nodes.trace.append(li);
+      if (selected.correction && !selected.clarification) nodes.trace.append(el(doc, 'li', null, ui('已参考个人口径')));
+      const topic = selected.topicSummary;
+      if (topic) {
+        const filters = Object.entries(topic.filters).map(([key, value]) => key + '=' + value);
+        nodes.trace.append(el(doc, 'li', null, [ui('查询摘要'), topic.count + ' ' + ui('次查询'),
+          topic.table, topic.latest, ...filters].join(' · ')));
+      }
     }
   }
 
@@ -846,6 +905,11 @@
     );
     if (summary.fingerprint) head.append(el(doc, 'p', 'quiet', ui('指纹 ') + summary.fingerprint));
     head.append(el(doc, 'p', 'quiet', ui('抽取时间 ') + (summary.extractedAt ? formatWhen(summary.extractedAt) : ui('未记录'))));
+    if (!model.readOnly && handlers.business) {
+      const button = el(doc, 'button', 'secondary', locale === 'en' ? 'Configure metrics' : '配置业务指标');
+      button.addEventListener('click', handlers.business);
+      head.append(button);
+    }
     root.append(head);
 
     const schema = el(doc, 'section', 'overview-block');
@@ -915,7 +979,10 @@
       );
       const edit = el(doc, 'button', 'text-action', ui('编辑'));
       edit.type = 'button';
-      edit.addEventListener('click', function () { handlers.edit(item); });
+      edit.addEventListener('click', function () {
+        if (item.title === '业务语义层') handlers.business();
+        else handlers.edit(item);
+      });
       const remove = el(doc, 'button', 'text-action', ui('删除'));
       remove.type = 'button';
       remove.addEventListener('click', function () { handlers.remove(item); });
@@ -930,6 +997,10 @@
   }
 
   function referenceDisplay(item) {
+    if (item.title === '业务语义层') {
+      try { return Object.keys(JSON.parse(item.body).metrics).join(' · '); }
+      catch { return item.title; }
+    }
     if (item.format === 'json' && /\.(pdf|docx)$/i.test(item.title)) {
       return Object.entries(JSON.parse(item.body)).map(function ([location, text]) {
         return location + '　' + text;
@@ -1005,6 +1076,42 @@
       });
       form.append(labeled(label, upload), feedback);
       const template = el(doc, 'button', 'secondary', ui('填入指标口径模板'));
+      const business = el(doc, 'button', 'secondary', ui('填入业务语义层模板'));
+      const configured = (state.overview.knowledge || []).some(item => item.title === '业务语义层');
+      business.type = 'button';
+      business.hidden = configured;
+      business.addEventListener('click', function () {
+        if (configured || title.value.trim() || body.value.trim()) return;
+        title.value = '业务语义层';
+        format.value = 'json';
+        body.value = JSON.stringify({
+          tables: {
+            orders: {label: '订单', key: 'id', fields: {
+              年度: {column: 'year', kind: 'year'},
+              城市: {column: 'city', kind: 'dimension'},
+              付款状态: {column: 'status', kind: 'dimension'},
+              订单金额: {column: 'amount', kind: 'measure', unit: '元'}
+            }},
+            refunds: {label: '退款单', key: 'id', fields: {
+              退款状态: {column: 'status', kind: 'dimension'},
+              退款金额: {column: 'amount', kind: 'measure', unit: '元'}
+            }}
+          },
+          relations: [{parent: 'orders', child: 'refunds', foreign_key: 'order_id', cardinality: 'one_to_many'}],
+          metrics: {
+            净收入: {aliases: ['实收净额'], table: 'orders', aggregate: 'sum', field: '订单金额',
+              year: '年度', dimensions: ['城市'], filters: {付款状态: 'paid'},
+              subtract: {table: 'refunds', field: '退款金额', filters: {退款状态: 'success'}}},
+            成交笔数: {table: 'orders', aggregate: 'count', year: '年度', dimensions: ['城市'],
+              filters: {付款状态: 'paid'}}
+          }
+        }, null, 2);
+        feedback.textContent = locale === 'en'
+          ? 'Example only. Match the tables, fields, units and status values to this database before saving.'
+          : '这是订单示例。保存前请按当前数据库修改表名、字段、单位和状态值。';
+        updateTemplate();
+        body.focus();
+      });
       template.type = 'button';
       template.addEventListener('click', function () {
         if (title.value.trim() || body.value.trim()) return;
@@ -1018,12 +1125,19 @@
       });
       function updateTemplate() {
         template.disabled = Boolean(title.value.trim() || body.value.trim());
+        business.disabled = template.disabled || configured;
+        body.rows = title.value.trim() === '业务语义层' ? 18 : 5;
       }
       template.addEventListener('click', updateTemplate);
       title.addEventListener('input', updateTemplate);
       body.addEventListener('input', updateTemplate);
       updateTemplate();
-      form.append(template);
+      const advanced = el(doc, 'details', 'schema-table');
+      advanced.append(el(doc, 'summary', null, locale === 'en' ? 'Advanced · JSON templates' : '高级设置 · JSON 模板'),
+        template, business);
+      form.append(advanced);
+    } else if (draft.title === '业务语义层') {
+      body.rows = 18;
     }
     function labeled(text, input) {
       const label = el(doc, 'label', 'overview-field', text);
@@ -1319,7 +1433,24 @@
         const result = await request('/api/sources/upload', { name: nameInput.value, description: description.value, data: data });
         state.sources = publicSources({ sources: state.sources.concat(result.source) });
         state.workspace = true; state.notice = ''; upload.close(); uploadForm.reset();
+        state.businessNotice = null;
         handlers.newConversation(result.source.id);
+        const id = result.source.id;
+        const en = locale === 'en';
+        try {
+          const info = await request('/api/sources/' + encodeURIComponent(id) + '/business');
+          if (id !== state.datasourceId || info.datasource_id !== id) return;
+          const names = Object.keys(info.config.metrics);
+          state.businessNotice = {source: id,
+            title: en ? names.length + ' suggested metrics' : '推荐 ' + names.length + ' 个业务指标',
+            text: [en ? info.table_count + ' tables' : info.table_count + ' 张表',
+              en ? info.config.relations.length + ' links' : info.config.relations.length + ' 条关联',
+              names.slice(0, 3).join('、') || info.warnings[0]].filter(Boolean).join(' · ')};
+        } catch {
+          state.businessNotice = {source: id, title: en ? 'Database added' : '已添加数据库',
+            text: en ? 'Analysis unavailable. Try again.' : '暂时无法分析，请重试。'};
+        }
+        paint();
       } catch (error) { uploadError.textContent = error.message || ui('添加失败，请重试'); }
       finally { saveSource.disabled = false; cancelUpload.disabled = false; uploadStatus.textContent = ''; }
     });
@@ -1353,6 +1484,7 @@
     closeNavigation.addEventListener('click', () => setNavigation(false, true));
     mobile?.addEventListener('change', () => setNavigation(false));
     doc.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && doc.querySelector?.('.memory-dialog[open], .business-editor[open]')) return;
       if (event.key === 'Escape' && !upload.open && shell.classList.contains('nav-open')) {
         setNavigation(false, true);
       } else if (event.key === 'Escape' && mobile?.matches && state.detailsOpen && !upload.open) {
@@ -1674,7 +1806,131 @@
       paint();
     }
 
+    function manageMemories(id, name) {
+      const path = '/api/sources/' + encodeURIComponent(id) + '/memories';
+      const dialog = el(doc, 'dialog', 'upload-dialog memory-dialog');
+      dialog.setAttribute('aria-label', ui('我的记忆') + ' · ' + name);
+      const header = el(doc, 'div', 'memory-line');
+      const status = el(doc, 'p', 'hint');
+      status.setAttribute('role', 'status');
+      const body = el(doc, 'div');
+      function button(label, action) {
+        const node = el(doc, 'button', null, ui(label));
+        node.type = 'button';
+        node.addEventListener('click', action);
+        return node;
+      }
+      header.append(el(doc, 'h2', null, ui('我的记忆') + ' · ' + name), button('关闭', () => dialog.close()));
+      dialog.append(header, el(doc, 'p', 'hint', ui('仅用于当前账号和这个数据库。新对话也会使用，本次明确要求优先。')), status, body);
+      dialog.addEventListener('close', () => dialog.remove());
+      doc.body.append(dialog);
+      dialog.showModal();
+
+      let scope;
+      async function sync(payload) {
+        if (payload) header.querySelector('button').focus();
+        body.inert = true;
+        try {
+          const result = await request(path, payload ? { ...payload, scope } : undefined);
+          if (!dialog.open) return;
+          scope = result.scope;
+          renderMemories(result.memories);
+          status.className = 'hint';
+          status.textContent = payload ? ui('已保存') : '';
+        } catch (error) {
+          status.className = 'form-error';
+          status.textContent = error.status === 409 && locale === 'en'
+            ? ui('记忆已变化或同名，请重新打开核对。') : error.message;
+        } finally {
+          body.inert = false;
+          dialog.scrollTop = 0;
+        }
+      }
+      function remove(item) {
+        if (root.confirm(ui('删除这条记忆？已有对话和结果将保留。'))) {
+          sync({action: 'delete', id: item.id, version: item.version});
+        }
+      }
+      function save(item, kind, term, value) {
+        sync(item ? {action: 'update', id: item.id, version: item.version, value}
+          : {action: 'create', kind, term, value});
+      }
+      function renderMemories(items) {
+        const pref = items.find(item => item.kind === 'preference');
+        const line = el(doc, 'div', 'memory-line preference');
+        const places = el(doc, 'select');
+        places.setAttribute('aria-label', ui('金额小数位'));
+        for (const n of ['', '0', '1', '2', '3', '4']) {
+          const option = el(doc, 'option', null, n || ui('原始精度'));
+          option.value = n;
+          places.append(option);
+        }
+        places.value = pref?.value ?? '';
+        line.append(el(doc, 'strong', null, ui('金额小数位')), places, button('保存偏好', () => {
+          if (places.value) save(pref, 'preference', 'amount_decimals', places.value);
+          else if (pref) remove(pref);
+        }));
+        body.replaceChildren(line, el(doc, 'p', 'hint', ui('仅影响金额预览，CSV 保留原值。')),
+          el(doc, 'h3', null, ui('口径纠错')));
+        const form = el(doc, 'form');
+        function field(label, max) {
+          const wrap = el(doc, 'label', 'upload-field', ui(label));
+          const input = el(doc, 'input');
+          input.maxLength = max;
+          input.required = true;
+          input.autocomplete = 'off';
+          wrap.append(input);
+          form.append(wrap);
+          return input;
+        }
+        const term = field('术语', 40);
+        term.minLength = 2;
+        const value = field('业务含义', 160);
+        const submit = el(doc, 'button', null, ui('保存口径'));
+        submit.type = 'submit';
+        const cancel = button('取消', () => edit(null));
+        form.append(submit, cancel);
+        let editing;
+        function edit(item) {
+          editing = item;
+          term.value = item?.term || '';
+          term.readOnly = Boolean(item);
+          value.value = item?.value || '';
+          cancel.hidden = !item;
+          submit.textContent = item ? ui('保存修改') : ui('保存口径');
+          (item ? value : term).focus();
+        }
+        cancel.hidden = true;
+        form.addEventListener('submit', event => {
+          event.preventDefault();
+          save(editing, 'correction', term.value, value.value);
+        });
+        items.filter(item => item.kind === 'correction').forEach(item => {
+          const row = el(doc, 'div', 'memory-entry');
+          const actions = el(doc, 'div', 'memory-line');
+          actions.append(el(doc, 'strong', null, item.term), button('编辑', () => edit(item)),
+            button('删除', () => remove(item)));
+          row.append(actions, el(doc, 'p', null, item.value));
+          body.append(row);
+        });
+        body.append(form);
+      }
+      sync();
+    }
+
     const handlers = {
+      business: function () {
+        if (state.team || !state.datasourceId || doc.querySelector('.business-editor')) return;
+        const id = state.datasourceId;
+        root.openBusinessEditor(doc, sourceById(state.sources, id), request, locale, function (names) {
+          if (id !== state.datasourceId) return;
+          state.businessNotice = {source: id, title: locale === 'en' ? 'Metrics saved' : '业务指标已保存',
+            text: names.slice(0, 3).join(' · ')};
+          if (state.view === 'overview') navigate(loadOverview);
+          else paint();
+        });
+      },
+      memories: manageMemories,
       removeConversation: async function (id) {
         if (state.navigating || state.sending || stopping || !root.confirm(ui('删除这条对话？'))) return;
         await removeConversations([id], true);
@@ -1887,6 +2143,7 @@
     schemaTables: schemaTables,
     knowledgeCards: knowledgeCards,
     renderOverview: renderOverview,
+    renderKnowledgeForm: renderKnowledgeForm,
     renderGrounding: renderGrounding,
     retrievalPreviewPayload: retrievalPreviewPayload,
     createState: createState,

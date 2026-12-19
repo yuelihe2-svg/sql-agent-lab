@@ -169,8 +169,9 @@ def test_explicit_filter_state_reaches_agent_and_is_scoped(tmp_path, monkeypatch
         assert 'year = 2024' in seen[-1]
     from sql_agent_lab.macsql.live_ui import Question
     events = []
-    prepared, block, expected = app._prepare_followup(cid, 'no-current-run',
+    prepared, context, expected = app._prepare_followup(cid, 'no-current-run',
         Question('custom', 'shop', '改成2023年'), events.append)
+    block = context['history_block']
     used = len(prepared.question.encode('utf-8')) + len(block.encode('utf-8'))
     assert used == events[-1]['budget']['used']
     assert used <= 1600
@@ -178,11 +179,11 @@ def test_explicit_filter_state_reaches_agent_and_is_scoped(tmp_path, monkeypatch
     assert "city = '杭州'" in expected
     assert ask(cid, '改成2023年')['rows'] == [[800]]
     assert ask(cid, '状态改成cancelled')['rows'] == [[900]]
-    fresh, block, expected = app._prepare_followup(cid, 'no-current-run',
+    fresh, context, expected = app._prepare_followup(cid, 'no-current-run',
         Question('custom', 'shop', '新问题，列出所有城市'), events.append)
     assert expected is None
     assert fresh.question == '新问题，列出所有城市'
-    assert '上海' not in block
+    assert '上海' not in context['history_block']
     for source in ('shop', 'archive'):
         other = app.create_conversation({'datasource_id': source})['id']
         requests = calls if use_graph else seen
@@ -191,6 +192,48 @@ def test_explicit_filter_state_reaches_agent_and_is_scoped(tmp_path, monkeypatch
         assert result['needs_clarification']
         assert result['sql'] is None
         assert len(requests) == count
+
+
+def test_batch_update_survives_long_sql_and_does_not_cross_topic(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+
+    app = build(tmp_path, monkeypatch)
+    with closing(sqlite3.connect(app.databases['shop'])) as db:
+        db.executescript("""
+            CREATE TABLE orders(year INTEGER, city TEXT, status TEXT, amount INTEGER);
+            INSERT INTO orders VALUES (2024,'上海','paid',100), (2023,'杭州','paid',800),
+                                      (2023,'杭州','cancelled',900);
+        """)
+    original = "SELECT SUM(amount) FROM orders WHERE year=2024 AND city='上海' AND status='paid'"
+    candidates = iter([original + ' AND 1=1' * 80, 'SELECT SUM(amount) FROM orders',
+                       'SELECT SUM(amount) FROM orders', 'SELECT n FROM numbers'])
+    calls = []
+
+    def model(**kwargs):
+        calls.append(kwargs['messages'])
+        return ModelReply('```sql\n' + next(candidates) + '\n```', 1, 1, simulated=True)
+
+    def factory(models, *, config):
+        return ReferenceMacSQLAgent(models, config=replace(config, model=model))
+
+    monkeypatch.setattr('sql_agent_lab.macsql.live_ui.ReferenceMacSQLAgent', factory)
+    cid = app.create_conversation({'datasource_id': 'shop'})['id']
+
+    def ask(text):
+        app.worker_done.clear()
+        app.post_conversation_message(cid, {'question': text})
+        wait_done(app)
+        return app.conversation_detail(cid)['runs'][-1]['result']
+
+    assert ask('统计2024年上海已付款订单总金额')['rows'] == [[100]]
+    assert ask('城市改为杭州，年份改为2023年')['rows'] == [[800]]
+    assert ask('状态改为cancelled')['rows'] == [[900]]
+    assert ask('另一个问题，列出所有数字')['rows'] == [[42]]
+    assert not any('UNTRUSTED CONVERSATION HISTORY' in m['content'] for m in calls[-1])
+    assert ask('年份改为2024年')['needs_clarification']
+    assert len(calls) == 4
 
 def test_city_followup_survives_malformed_model_reply(tmp_path, monkeypatch):
     import sqlite3

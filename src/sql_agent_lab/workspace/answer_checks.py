@@ -7,6 +7,10 @@ class NeedsClarification(Exception):
 
 
 _YEAR_CHANGE = re.compile(r'\s*(?:改成|换成|改为)([12][0-9]{3})年(?:呢)?[？?。]*\s*')
+_RELATIVE_RECORD = re.compile(
+    r'\s*(?:请问[，,\s]*)?(?:那(?:么)?[，,\s]*)?(?:上|下|前|后)一(?:笔|条)'
+    r'(?:记录|订单|工单|交易)?(?:的?(?:金额|数量|状态|编号))?'
+    r'(?:是|有|为)?(?:多少(?:元|件)?|什么|几件)?(?:呢|啊)?[？?。！!]*\s*')
 
 
 def unspecified_conversion_rate(question):
@@ -23,6 +27,8 @@ def clarification(question, turns):
         return '请说明转化率的分子和分母，例如已付款订单数占全部订单数，或下单访客数占全部访客数。要统计哪个时间范围？'
     # A follow-up without an antecedent must not invent a metric or filters.
     usable = any(t.get('sql') for t in turns)
+    if not usable and _RELATIVE_RECORD.fullmatch(question):
+        return '请说明以哪条记录为起点、按什么顺序查找，以及想查看哪个字段（例如金额）。'
     if not usable and re.fullmatch(
             r"\s*(?:这些|那些|它们)(?:一共|总共)?(?:有)?(?:几|多少)(?:笔|条|个|件)[？?。！!]*\s*", question):
         return '你说的“这些”指哪些记录？请补充要计数的对象和筛选范围。'

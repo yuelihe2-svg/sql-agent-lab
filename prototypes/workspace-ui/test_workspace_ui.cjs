@@ -49,6 +49,17 @@ const detail = {
 const turns = studio.pairTurns(detail);
 assert.deepEqual(turns.map(function (item) { return item.role; }), ['user', 'assistant', 'user', 'assistant']);
 assert.equal(turns[1].sql, 'SELECT n FROM numbers');
+const memoryView = studio.pairTurns({
+  messages: detail.messages.slice(0, 1),
+  runs: [{ ...detail.runs[0], result: { ...detail.runs[0].result,
+    display_amounts: { '0,0': '42.00' }, topic_summary: { count: 3 }, correction_ref: { version: 2 },
+    memory_check: { status: 'repaired', checked: ['status'], added: ['status'] } } }]
+})[1];
+assert.equal(memoryView.displayAmounts['0,0'], '42.00');
+assert.equal(memoryView.topicSummary.count, 3);
+assert.equal(memoryView.correction.version, 2);
+assert.deepEqual(memoryView.memoryCheck.added, ['status']);
+assert.deepEqual(memoryView.rows, [[42]]);
 assert.equal(turns[1].complete, true);
 assert.equal(turns[1].body.includes('42'), true);
 assert.equal(turns[3].state, 'failed');
@@ -72,7 +83,9 @@ function fakeDoc() {
         for (let i = 0; i < arguments.length; i += 1) this.children.push(arguments[i]);
       },
       setAttribute() {},
-      addEventListener() {},
+      dataset: {},
+      focus() {},
+      addEventListener(name, fn) { (this[name + 'Handlers'] ||= []).push(fn); },
       get textContent() { return this._text; },
       set textContent(value) { this._text = value == null ? '' : String(value); }
     };
@@ -112,6 +125,17 @@ const declared = studio.schemaTables({
 assert.equal(declared[0].foreignKeys.length, 1);
 
 const shopDoc = { id: 'k1', datasource_id: 'shop', title: '<img src=x>', format: 'markdown', version: 2, provenance: 'user', body: 'Net revenue' };
+const form = studio.renderKnowledgeForm(fakeDoc(), {overview: {knowledge: []}}, {});
+const businessButton = form.children.flatMap(item => item.children).find(item => item.textContent === '填入业务语义层模板');
+businessButton.clickHandlers[0]();
+const fields = form.children.flatMap(item => item.children);
+assert.equal(fields.find(item => item.name === 'title').value, '业务语义层');
+assert.equal(fields.find(item => item.name === 'format').value, 'json');
+const config = JSON.parse(fields.find(item => item.name === 'body').value);
+assert.equal(config.metrics.净收入.subtract.table, config.relations[0].child);
+assert.equal(businessButton.disabled, true);
+const existingForm = studio.renderKnowledgeForm(fakeDoc(), {overview: {knowledge: [{title: '业务语义层'}]}}, {});
+assert.equal(existingForm.children.flatMap(item => item.children).find(item => item.textContent === '填入业务语义层模板').hidden, true);
 const cards = studio.knowledgeCards([shopDoc, { id: 'k2', datasource_id: 'archive', title: 'Other', version: 1, provenance: 'user', body: 'archive only' }], 'shop');
 assert.equal(cards.length, 1);
 assert.equal(cards[0].verification, 'user_provided_unverified');

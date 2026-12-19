@@ -78,6 +78,29 @@ def test_candidate_comparison_keeps_literal_values_and_requires_one_statement():
     assert not matches_followup_sql(expected + '; SELECT 1', expected)
     assert not matches_followup_sql(expected.replace(' AND ', ' OR '), expected)
 
+
+def test_atomic_multi_filter_edit_preserves_query_structure():
+    state = QueryState(SQL)
+    assert state.table == 'orders'
+    assert dict(state.filters) == {'year': '2024', 'city': '上海', 'status': 'paid'}
+    text, updated = resolve_filter_followup(
+        '城市改为杭州，年份改成2023年，状态改为等待付款（pending），其他条件不变呢？', [{'sql': SQL}])
+    assert updated == state.replace_filters({'year': '2023', 'city': '杭州', 'status': 'pending'})
+    assert '城市、年份、状态' in text
+    assert 'GROUP BY city HAVING SUM(amount) > 5 ORDER BY SUM(amount) DESC LIMIT 3 OFFSET 1' in updated
+    assert resolve_filter_followup('那2024年呢？', [{'sql': updated}])[1] == (
+        state.replace_filters({'city': '杭州', 'status': 'pending'}))
+    assert state.sql == SQL
+
+
+@pytest.mark.parametrize('question', [
+    '城市改成杭州，城市改成苏州', '城市改成杭州，年份改成去年',
+    '城市改成杭州，状态改成paid', '城市改成杭州年份改成2023年',
+])
+def test_conflicting_or_incomplete_edits_never_partially_apply(question):
+    with pytest.raises(NeedsClarification):
+        resolve_filter_followup(question, [{'sql': "SELECT COUNT(*) FROM orders WHERE city='上海' AND year=2024"}])
+
 def test_natural_filter_replacements_use_scoped_city_and_explicit_status_code():
     turns = [{'sql': SQL}]
     city_sql = resolve_filter_followup('那杭州呢？', turns, lookup_city=lambda t, v: (t, v) == ('orders', '杭州'))[1]

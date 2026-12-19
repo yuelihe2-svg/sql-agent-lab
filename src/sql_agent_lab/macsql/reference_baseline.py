@@ -101,10 +101,19 @@ class ReferenceMacSQLAgent(ReferenceGraphAgent):
                            self.config.context.context_window - output_tokens - self.config.context.safety_margin)
         for level in range(4):
             prompt = make_prompt(schema_text(schema, level, preserve_types=role == 'semantic_review'))
-            messages = _messages(prompt, self.grounding_block, self.conversation_block)
+            history = self.conversation_block
+            if self.history_fitter:
+                # Include the chat framing of an extra user message. The final
+                # policy still checks the entire request after packing history.
+                framed = _messages(prompt, self.grounding_block)
+                framed.append({'role': 'user', 'content': ''})
+                available = input_budget - self.config.context.count_tokens(framed)
+                history = self.history_fitter(max(0, available))
+            messages = _messages(prompt, self.grounding_block, history)
             units = self.config.context.count_tokens(messages)
             if units <= input_budget:
                 return messages, {'level': level, 'input_budget_units': units,
+                                  'history_bytes': len(history.encode('utf-8')),
                                   'schema_identifiers_preserved': True, 'max_output_tokens': output_tokens,
                                   'schema_types_preserved': role == 'semantic_review' or level < 3,
                                   'budget_unit': 'utf8_byte_upper_bound',

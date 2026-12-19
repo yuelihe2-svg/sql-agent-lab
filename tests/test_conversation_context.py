@@ -224,3 +224,49 @@ def test_scope_and_history_shape_are_rejected():
             conversation_id='', datasource_id=SOURCE, question='问', history=[])
     with pytest.raises(ValueError):
         build('问', {'not': 'a list'})
+
+
+def test_query_anchor_is_independent_of_display_clipping_and_scoped():
+    from sql_agent_lab.workspace.conversation_context import latest_query_turn
+    sql = "SELECT amount FROM orders WHERE city='上海'" + " AND 1 = 1" * 60
+    latest = turn('统计金额', sql=sql)
+
+    def anchor(item, question='城市改为杭州'):
+        return latest_query_turn([latest, item], conversation_id=CONV, datasource_id=SOURCE, question=question)
+
+    assert build('继续', [latest])['turns'][0]['sql_truncated']
+    assert anchor(latest)['sql'] == sql
+    for item in (turn('失败', state='failed', sql=sql), turn('查询中', state='running', sql=sql),
+                 turn('另一会话', conversation_id=OTHER, sql=sql), turn('另一库', datasource_id=OTHER_SOURCE, sql=sql),
+                 turn('超长', sql=sql * 10), turn('仅文档'), turn('路径', sql="SELECT '/tmp/secret'")):
+        assert anchor(item) is None
+    assert anchor(latest, '另一个问题，计算退款金额') is None
+
+
+def test_dynamic_role_history_shrinks_before_required_inputs():
+    from functools import partial
+    from sql_agent_lab.macsql.context import ContextBudgetExceeded, ContextPolicy
+    from sql_agent_lab.macsql.reference_baseline import ReferenceMacSQLAgent
+    from sql_agent_lab.macsql.reference_core import ROLES, WorkflowConfig
+    from sql_agent_lab.workspace.conversation_context import fit_history_block, WORKSPACE_BUDGET_BYTES
+
+    history = [turn(f'第{i}轮，核对上海的订单', sql='SELECT 9') for i in range(1, 37)]
+    candidate = build('继续', history, budget_bytes=WORKSPACE_BUDGET_BYTES)
+    policy = ContextPolicy(input_budget=5000, context_window=6600)
+    agent = ReferenceMacSQLAgent({role: 'offline' for role in ROLES}, config=WorkflowConfig(None, None, context=policy))
+    agent.history_fitter = partial(fit_history_block, candidate['turns'])
+    agent.grounding_block = '业务说明'
+    sizes = []
+    for chars, reserve in [(10, 1000), (10, 2400), (900, 2400), (1080, 2400)]:
+        question = '继续' + '问' * chars
+        messages, info = agent._fit('decomposer', lambda schema: question, {}, output_limit=reserve)
+        assert messages[1]['content'] == question and messages[2]['content'] == '业务说明'
+        assert policy.count_tokens(messages) <= info['input_budget_limit']
+        if info['history_bytes']:
+            block = messages[-1]['content']
+            assert '第36轮' in block and '第1轮，' not in block
+            assert info['history_bytes'] == len(block.encode())
+        sizes.append(info['history_bytes'])
+    assert sizes[0] > sizes[1] > sizes[2] > sizes[3] == 0
+    with pytest.raises(ContextBudgetExceeded):
+        agent._fit('decomposer', lambda schema: '问' * 1300, {}, output_limit=2400)

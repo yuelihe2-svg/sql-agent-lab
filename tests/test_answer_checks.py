@@ -7,6 +7,15 @@ def test_missing_antecedent():
     assert clarification('统计2024年杭州订单金额', []) is None
 
 
+def test_relative_record_without_a_reference_requests_an_anchor():
+    for question in ('那上一笔是多少？', '请问，下一条工单的状态是什么？', '前一笔交易的金额呢？'):
+        for history in ([], [{'sql': ''}]):
+            prompt = clarification(question, history)
+            assert all(word in prompt for word in ('起点', '顺序', '字段'))
+    assert clarification('按工单号排序，工单 12 的上一笔金额是多少？', []) is None
+    assert clarification('下一条工单状态是什么？', [{'sql': 'SELECT ticket_id FROM repairs WHERE ticket_id=12'}]) is None
+
+
 def test_no_false_zero_or_total():
     assert '零' in result_caveat({'status': 'ok', 'preview_rows': []})
     assert '空值' in result_caveat({'status': 'ok', 'preview_rows': [[None]]})
